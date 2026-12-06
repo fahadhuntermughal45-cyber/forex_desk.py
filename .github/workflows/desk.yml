@@ -1,0 +1,1166 @@
+name: Forex Desk
+
+# ===== SIRF YAHAN APNI VALUES LIKHEIN (repository PRIVATE rakhein) =====
+env:
+  WA_TO: "+923434618567"          # apna WhatsApp number (+92 ke saath)
+  CALLMEBOT_KEY: "PASTE_KEY_HERE" # CallMeBot ki API key
+  BALANCE: "1"                  # aap ka balance (USD)
+  LEVERAGE: ""  1:1000               # aap ki leverage
+  PAIRS: "EURUSD GBPUSD USDJPY AUDUSD"
+  TF: "H1"                        # H1 ya H4 (15 minute ke liye M15)
+# ======================================================================
+
+on:
+  schedule:
+    - cron: "5 * * * 1-5"         # har ghante, Somwar se Jumma
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: forex-desk
+  cancel-in-progress: false
+
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Bot file banao
+        run: |
+          cat > forex_desk.py << 'PYEOF'
+          #!/usr/bin/env python3
+          """
+          FOREX MULTI-AGENT DESK  (intraday, M1 se D1 tak)
+          =================================================
+          7 agents, ek professional desk ki tarah:
+
+            1. Data Agent        market data (MT5/XM, Yahoo, ya demo), spread, account, symbol specs
+            2. Strategy Lab      7 strategies ko spread ke saath backtest karta hai, SL/TP grid aazmata hai,
+                                 out-of-sample test se sirf pass hone wali strategies approve karta hai
+            3. Technical Agent   multi-timeframe trend, ADX, RSI, MACD, volatility, support/resistance, session
+            4. News Agent        economic calendar (high-impact events par trade block) + headlines
+            5. Risk Agent        lot, margin, leverage, daily limits
+            6. Judge Agent       sab ki raay jama karke BUY / SELL / NO TRADE aur confidence score
+            7. Reporter Agent    dashboard (browser), WhatsApp, journal
+
+          Ye koi order nahi lagata. Trade aap khud lete hain.
+
+          Install:  pip install pandas numpy requests yfinance MetaTrader5   (MetaTrader5 sirf Windows par, optional)
+
+          Run:
+            python forex_desk.py --source demo --once          # pehle demo (internet/MT5 ke baghair)
+            python forex_desk.py                               # sab kuch poochta hai, phir chalta hai
+            python forex_desk.py --pairs EURUSD GBPUSD --tf M15 H1 --balance 500 --leverage 500
+            python forex_desk.py --serve 8000                  # phone par bhi dashboard (same WiFi)
+
+          WhatsApp: environment variables CALLMEBOT_KEY + WA_TO  (ya TWILIO_SID, TWILIO_TOKEN, WA_TO)
+          """
+          import argparse
+          import base64
+          import html
+          import json
+          import math
+          import os
+          import socket
+          import sys
+          import threading
+          import time
+          import urllib.parse
+          import urllib.request
+          import xml.etree.ElementTree as ET
+          import zlib
+          from functools import partial
+          from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
+
+          import numpy as np
+          import pandas as pd
+
+          # ------------------------------------------------------------------ constants
+          TFS = {
+              "M1":  dict(sec=60,    yf=("1m", "7d"),     rs=None,  htf="15min", hn="M15"),
+              "M5":  dict(sec=300,   yf=("5m", "60d"),    rs=None,  htf="1h",    hn="H1"),
+              "M15": dict(sec=900,   yf=("15m", "60d"),   rs=None,  htf="1h",    hn="H1"),
+              "M30": dict(sec=1800,  yf=("30m", "60d"),   rs=None,  htf="4h",    hn="H4"),
+              "H1":  dict(sec=3600,  yf=("60m", "720d"),  rs=None,  htf="4h",    hn="H4"),
+              "H4":  dict(sec=14400, yf=("60m", "720d"),  rs="4h",  htf="1D",    hn="D1"),
+              "D1":  dict(sec=86400, yf=("1d", "10y"),    rs=None,  htf="1W",    hn="W1"),
+          }
+          MT5_BARS = {"M1": 20000, "M5": 15000, "M15": 10000, "M30": 8000, "H1": 8000, "H4": 5000, "D1": 3000}
+          DEFAULT_PAIRS = ["EURUSD", "GBPUSD", "USDJPY", "AUDUSD", "USDCAD", "USDCHF", "NZDUSD"]
+          GRID_SL = [1.0, 1.5, 2.0]
+          GRID_RR = [1.0, 1.5, 2.0, 3.0]
+          LEVS = [30, 50, 100, 200, 500, 1000, 2000]
+          JOURNAL_FILE = "desk_journal.json"
+          LAB_FILE = "desk_lab.json"
+          DASH_DIR = "dashboard"
+
+
+          def now_utc():
+              return pd.Timestamp.now(tz="UTC").tz_localize(None)
+
+
+          def pip_of(pair):
+              return 0.01 if pair.endswith("JPY") else 0.0001
+
+
+          def digits_of(pair):
+              return 3 if pair.endswith("JPY") else 5
+
+
+          def esc(x):
+              return html.escape(str(x))
+
+
+          # ------------------------------------------------------------------ indicators
+          def ema(s, n):
+              return s.ewm(span=n, adjust=False).mean()
+
+
+          def rsi(s, n=14):
+              d = s.diff()
+              up = d.clip(lower=0).ewm(alpha=1 / n, adjust=False).mean()
+              dn = (-d.clip(upper=0)).ewm(alpha=1 / n, adjust=False).mean()
+              return 100 - 100 / (1 + up / dn.replace(0, np.nan))
+
+
+          def atr(df, n=14):
+              pc = df.close.shift()
+              tr = pd.concat([df.high - df.low, (df.high - pc).abs(), (df.low - pc).abs()], axis=1).max(axis=1)
+              return tr.ewm(alpha=1 / n, adjust=False).mean()
+
+
+          def adx(df, n=14):
+              up, dn = df.high.diff(), -df.low.diff()
+              plus = pd.Series(np.where((up > dn) & (up > 0), up, 0.0), index=df.index)
+              minus = pd.Series(np.where((dn > up) & (dn > 0), dn, 0.0), index=df.index)
+              a = atr(df, n)
+              pdi = 100 * plus.ewm(alpha=1 / n, adjust=False).mean() / a
+              mdi = 100 * minus.ewm(alpha=1 / n, adjust=False).mean() / a
+              dx = 100 * (pdi - mdi).abs() / (pdi + mdi).replace(0, np.nan)
+              return dx.ewm(alpha=1 / n, adjust=False).mean()
+
+
+          def features(df, tf):
+              c = df.close
+              F = {"e20": ema(c, 20), "e50": ema(c, 50), "e200": ema(c, 200), "rsi": rsi(c),
+                   "atr": atr(df), "adx": adx(df)}
+              m = ema(c, 12) - ema(c, 26)
+              F["macd"], F["hist"] = m, m - ema(m, 9)
+              mid, sd = c.rolling(20).mean(), c.rolling(20).std()
+              F["bbm"], F["bbu"], F["bbl"], F["bbw"] = mid, mid + 2 * sd, mid - 2 * sd, 4 * sd / mid
+              hc = c.resample(TFS[tf]["htf"]).last().dropna()
+              F["htf"] = ema(hc, 50).shift(1).reindex(df.index, method="ffill")
+              F["htf_up"] = c > F["htf"]
+              F["htf_dn"] = c < F["htf"]
+              return F
+
+
+          def session_mask(idx):
+              hr = np.asarray(idx.hour)
+              return pd.Series((hr >= 7) & (hr < 20), index=idx)
+
+
+          # ------------------------------------------------------------------ strategies
+          def edge(buy, sell):
+              t = pd.Series(0, index=buy.index)
+              t[buy & ~buy.shift(1, fill_value=False)] = 1
+              t[sell & ~sell.shift(1, fill_value=False)] = -1
+              return t
+
+
+          def s_pullback(df, F):
+              c, o = df.close, df.open
+              lo3, hi3 = df.low.rolling(3).min(), df.high.rolling(3).max()
+              buy = (F["e20"] > F["e50"]) & F["htf_up"] & (lo3 <= F["e20"]) & (c > F["e20"]) & (c > o) \
+                  & (F["rsi"] > 45) & (F["rsi"] < 65) & (F["adx"] >= 20)
+              sell = (F["e20"] < F["e50"]) & F["htf_dn"] & (hi3 >= F["e20"]) & (c < F["e20"]) & (c < o) \
+                  & (F["rsi"] < 55) & (F["rsi"] > 35) & (F["adx"] >= 20)
+              return edge(buy, sell)
+
+
+          def s_donchian(df, F):
+              c = df.close
+              hh, ll = df.high.rolling(20).max().shift(1), df.low.rolling(20).min().shift(1)
+              return edge((c > hh) & F["htf_up"] & (F["adx"] >= 20), (c < ll) & F["htf_dn"] & (F["adx"] >= 20))
+
+
+          def s_rsi_rev(df, F):
+              r, c, o = F["rsi"], df.close, df.open
+              rng = F["adx"] < 22
+              buy = rng & (r > 30) & (r.shift(1) <= 30) & (c > o)
+              sell = rng & (r < 70) & (r.shift(1) >= 70) & (c < o)
+              return edge(buy, sell)
+
+
+          def s_squeeze(df, F):
+              c = df.close
+              sq = (F["bbw"] <= F["bbw"].rolling(100).quantile(0.25)).astype(float).rolling(6).max() > 0
+              return edge(sq & (c > F["bbu"]) & F["htf_up"], sq & (c < F["bbl"]) & F["htf_dn"])
+
+
+          def s_macd(df, F):
+              c, h = df.close, F["hist"]
+              buy = (h > 0) & (h.shift(1) <= 0) & (c > F["e50"]) & F["htf_up"]
+              sell = (h < 0) & (h.shift(1) >= 0) & (c < F["e50"]) & F["htf_dn"]
+              return edge(buy, sell)
+
+
+          def s_engulf(df, F):
+              c, o, h, l = df.close, df.open, df.high, df.low
+              bull = (c > o) & (c.shift(1) < o.shift(1)) & (c >= o.shift(1)) & (o <= c.shift(1))
+              bear = (c < o) & (c.shift(1) > o.shift(1)) & (c <= o.shift(1)) & (o >= c.shift(1))
+              buy = bull & (F["e20"] > F["e50"]) & (l <= F["e20"]) & F["htf_up"]
+              sell = bear & (F["e20"] < F["e50"]) & (h >= F["e20"]) & F["htf_dn"]
+              return edge(buy, sell)
+
+
+          def s_vote(df, F):
+              c, o = df.close, df.open
+              z = lambda b, s: np.where(b, 1, np.where(s, -1, 0))
+              a1 = z((c > F["e50"]) & (F["e20"] > F["e50"]), (c < F["e50"]) & (F["e20"] < F["e50"]))
+              a2 = z((F["hist"] > 0) & (F["rsi"] > 50) & (F["rsi"] < 70), (F["hist"] < 0) & (F["rsi"] < 50) & (F["rsi"] > 30))
+              ex = F["bbw"] > F["bbw"].rolling(20).mean()
+              a3 = z(ex & (c > F["bbm"]), ex & (c < F["bbm"]))
+              vol = df.volume.where(df.volume > 0, df.high - df.low)
+              obv = (np.sign(c.diff()).fillna(0) * vol).cumsum()
+              oe, strong = ema(obv, 20), vol > vol.rolling(20).mean()
+              a4 = z((obv > oe) & strong & (c > o), (obv < oe) & strong & (c < o))
+              a5 = z(c > df.high.rolling(10).max().shift(1), c < df.low.rolling(10).min().shift(1))
+              A = np.vstack([a1, a2, a3, a4, a5])
+              vb, vs = (A == 1).sum(axis=0), (A == -1).sum(axis=0)
+              buy = pd.Series((vb >= 4) & (vs == 0), index=df.index) & F["htf_up"] & (F["adx"] >= 20)
+              sell = pd.Series((vs >= 4) & (vb == 0), index=df.index) & F["htf_dn"] & (F["adx"] >= 20)
+              return edge(buy, sell)
+
+
+          STRATS = {
+              "Trend Pullback": s_pullback,
+              "Donchian Breakout": s_donchian,
+              "RSI Reversion": s_rsi_rev,
+              "Squeeze Breakout": s_squeeze,
+              "MACD Trend": s_macd,
+              "Engulfing @EMA": s_engulf,
+              "5-Vote Consensus": s_vote,
+          }
+
+
+          # ------------------------------------------------------------------ backtest engine
+          def backtest(df, atr_arr, t, spread, slm, rr, hold, cooldown):
+              c, h, l, idx = df.close.values, df.high.values, df.low.values, df.index
+              n = len(c)
+              out_t, out_r = [], []
+              nxt = 60
+              for i in np.flatnonzero(t != 0):
+                  if i < nxt:
+                      continue
+                  if i >= n - 1:
+                      break
+                  a = atr_arr[i]
+                  if not a > 0:
+                      continue
+                  d = int(t[i])
+                  entry = c[i]
+                  risk = max(slm * a, 5 * spread)
+                  sl, tp = entry - d * risk, entry + d * risk * rr
+                  end = min(n - 1, i + hold)
+                  r, j = None, i + 1
+                  while j <= end:
+                      hit_sl = l[j] <= sl if d == 1 else h[j] >= sl
+                      hit_tp = h[j] >= tp if d == 1 else l[j] <= tp
+                      if hit_sl:
+                          r = -1.0
+                          break
+                      if hit_tp:
+                          r = rr
+                          break
+                      j += 1
+                  if r is None:
+                      if i + hold > n - 1:
+                          break
+                      j = end
+                      r = (c[j] - entry) * d / risk
+                  r -= spread / risk
+                  out_t.append(idx[i])
+                  out_r.append(r)
+                  nxt = max(j + 1, i + cooldown)
+              return pd.Series(out_r, index=pd.DatetimeIndex(out_t), dtype=float)
+
+
+          def stats(r):
+              if len(r) == 0:
+                  return dict(n=0, win=0.0, pf=0.0, net=0.0, dd=0.0)
+              w, lo = r[r > 0], r[r <= 0]
+              pf = w.sum() / abs(lo.sum()) if lo.sum() != 0 else 99.0
+              cum = r.cumsum()
+              return dict(n=len(r), win=len(w) / len(r) * 100, pf=float(min(pf, 99.0)),
+                          net=float(r.sum()), dd=float((cum - cum.cummax()).min()))
+
+
+          def tstat(r):
+              if len(r) < 5 or r.std() == 0:
+                  return 0.0
+              return float(r.mean() / (r.std() / math.sqrt(len(r))))
+
+
+          def chunks_positive(r):
+              if len(r) < 9:
+                  return 0
+              return int(sum(p.sum() > 0 for p in np.array_split(r.values, 3)))
+
+
+          def run_lab(df, F, tf, spread, cfg):
+              """Har strategy: train(70%) par behtar SL/TP chuno, baaki 30% par jaancho."""
+              atr_arr = F["atr"].values
+              sess = session_mask(df.index) if (cfg.session and TFS[tf]["sec"] <= 3600) else None
+              cut = df.index[int(len(df) * 0.7)]
+              rows = []
+              for name, fn in STRATS.items():
+                  trig = fn(df, F)
+                  if sess is not None:
+                      trig = trig.where(sess, 0)
+                  t = trig.values.astype(int)
+                  best = None
+                  for slm in GRID_SL:
+                      for rr in GRID_RR:
+                          r = backtest(df, atr_arr, t, spread, slm, rr, cfg.hold, cfg.cooldown)
+                          s = stats(r[r.index < cut])
+                          if s["n"] < max(10, cfg.min_trades // 3) or s["pf"] < 1.05:
+                              continue
+                          if best is None or s["net"] > best[0]:
+                              best = (s["net"], slm, rr)
+                  slm, rr = (best[1], best[2]) if best else (1.5, 2.0)
+                  r = backtest(df, atr_arr, t, spread, slm, rr, cfg.hold, cfg.cooldown)
+                  s_all, s_test = stats(r), stats(r[r.index >= cut])
+                  cons, ts = chunks_positive(r), tstat(r)
+                  # sakht shartein: 84 settings aazmane se ittefaqi (lucky) pass ka khatra hai
+                  approved = bool(best and s_all["n"] >= cfg.min_trades and s_test["n"] >= 10
+                                  and s_test["pf"] >= 1.3 and s_test["net"] > 0 and cons >= 3 and ts >= 2.5)
+                  rows.append(dict(name=name, sl=slm, rr=rr, all=s_all, test=s_test, cons=cons, t=ts, approved=approved))
+              return rows
+
+
+          # ------------------------------------------------------------------ 1. DATA AGENT
+          class DataAgent:
+              def __init__(self, cfg):
+                  self.cfg, self.mt5, self.sym = cfg, None, {}
+                  self.offset, self.offset_ok = cfg.server_offset * 3600, False
+                  src = cfg.source
+                  if src in ("auto", "mt5"):
+                      try:
+                          import MetaTrader5 as m
+                          if (m.initialize(cfg.path) if cfg.path else m.initialize()):
+                              self.mt5, src = m, "mt5"
+                          elif cfg.source == "mt5":
+                              raise SystemExit(f"MT5 connect nahi hua: {m.last_error()}")
+                      except ImportError:
+                          if cfg.source == "mt5":
+                              raise SystemExit("pip install MetaTrader5 (sirf Windows)")
+                      if self.mt5 is None:
+                          src = "yahoo"
+                  self.source = src
+
+              # --- MT5 helpers
+              def mt5_symbol(self, pair):
+                  if pair in self.sym:
+                      return self.sym[pair]
+                  m, s = self.mt5, None
+                  for cand in (pair + self.cfg.suffix, pair):
+                      if m.symbol_info(cand):
+                          s = cand
+                          break
+                  if s is None:
+                      found = m.symbols_get(f"*{pair}*")
+                      s = sorted(found, key=lambda x: len(x.name))[0].name if found else None
+                  if s:
+                      m.symbol_select(s, True)
+                  self.sym[pair] = s
+                  return s
+
+              def _server_offset(self, s):
+                  if self.offset_ok:
+                      return self.offset
+                  tick = self.mt5.symbol_info_tick(s)
+                  if tick:
+                      diff = tick.time - time.time()
+                      off = round(diff / 3600) * 3600
+                      if abs(off) <= 14 * 3600 and abs(diff - off) < 1200:
+                          self.offset, self.offset_ok = off, True
+                  return self.offset
+
+              # --- history (index hamesha UTC)
+              def history(self, pair, tf):
+                  try:
+                      if self.source == "mt5":
+                          return self._mt5(pair, tf)
+                      if self.source == "yahoo":
+                          return self._yahoo(pair, tf)
+                      return self._demo(pair, tf)
+                  except Exception as e:
+                      print(f"[data] {pair} {tf}: {e}")
+                      return None
+
+              def _mt5(self, pair, tf):
+                  s = self.mt5_symbol(pair)
+                  if not s:
+                      return None
+                  const = getattr(self.mt5, "TIMEFRAME_" + tf)
+                  rates = self.mt5.copy_rates_from_pos(s, const, 0, self.cfg.bars or MT5_BARS[tf])
+                  if rates is None or len(rates) < 300:
+                      return None
+                  df = pd.DataFrame(rates)
+                  df.index = pd.to_datetime(df["time"], unit="s") - pd.Timedelta(seconds=self._server_offset(s))
+                  df = df.rename(columns={"tick_volume": "volume"})[["open", "high", "low", "close", "volume"]]
+                  return df.iloc[:-1]
+
+              def _yahoo(self, pair, tf):
+                  """Seedha Yahoo ke chart API se (yfinance ke baghair, phone/Termux par bhi chalta hai)."""
+                  interval, period = TFS[tf]["yf"]
+                  days = {"1m": 6, "5m": 59, "15m": 59, "30m": 59, "60m": 720, "1d": 3650}[interval]
+                  now = int(time.time())
+                  url = (f"https://query1.finance.yahoo.com/v8/finance/chart/{pair}=X?interval={interval}"
+                         f"&period1={now - days * 86400}&period2={now}")
+                  try:
+                      res = json.loads(http_get(url, 25))["chart"]["result"][0]
+                      q = res["indicators"]["quote"][0]
+                      n = len(q["close"])
+                      df = pd.DataFrame({"open": q["open"], "high": q["high"], "low": q["low"], "close": q["close"],
+                                         "volume": q.get("volume") or [0] * n},
+                                        index=pd.to_datetime(res["timestamp"], unit="s"))
+                      df = df.dropna().iloc[:-1]
+                      if TFS[tf]["rs"]:
+                          df = df.resample(TFS[tf]["rs"]).agg({"open": "first", "high": "max", "low": "min",
+                                                               "close": "last", "volume": "sum"}).dropna().iloc[:-1]
+                      if len(df) >= 300:
+                          return df
+                  except Exception as e:
+                      print(f"[data] seedha Yahoo nahi chala ({e}), yfinance try kar raha hoon")
+                  return self._yahoo_yf(pair, tf)
+
+              def _yahoo_yf(self, pair, tf):
+                  import yfinance as yf
+                  interval, period = TFS[tf]["yf"]
+                  df = yf.download(pair + "=X", period=period, interval=interval, auto_adjust=False, progress=False)
+                  if isinstance(df.columns, pd.MultiIndex):
+                      df.columns = df.columns.get_level_values(0)
+                  df.columns = [str(c).lower() for c in df.columns]
+                  df = df[["open", "high", "low", "close", "volume"]].dropna()
+                  if df.index.tz is not None:
+                      df.index = df.index.tz_convert("UTC").tz_localize(None)
+                  df = df.iloc[:-1]
+                  if TFS[tf]["rs"]:
+                      df = df.resample(TFS[tf]["rs"]).agg({"open": "first", "high": "max", "low": "min",
+                                                           "close": "last", "volume": "sum"}).dropna().iloc[:-1]
+                  return df if len(df) >= 300 else None
+
+              def _demo(self, pair, tf):
+                  sec, n = TFS[tf]["sec"], 6000
+                  end = now_utc().floor(f"{sec}s")
+                  idx = pd.date_range(end=end, periods=n, freq=f"{sec}s")
+                  rng = np.random.default_rng(zlib.crc32((pair + tf).encode()))
+                  base = {"EURUSD": 1.08, "GBPUSD": 1.27, "USDJPY": 150.0, "AUDUSD": 0.66}.get(pair, 1.0)
+                  vol = base * 0.0006 * math.sqrt(sec / 3600) ** 0.9
+                  ret = rng.normal(0, vol, n) + vol * 0.15 * np.sin(np.arange(n) / 120.0)
+                  close = base * np.exp(np.cumsum(ret) / base * 0.6)
+                  op = np.r_[close[0], close[:-1]]
+                  hi = np.maximum(op, close) + np.abs(rng.normal(0, vol * 0.5, n))
+                  lo = np.minimum(op, close) - np.abs(rng.normal(0, vol * 0.5, n))
+                  return pd.DataFrame({"open": op, "high": hi, "low": lo, "close": close, "volume": 0}, index=idx)
+
+              # --- account / symbol info
+              def account(self):
+                  if self.mt5:
+                      a = self.mt5.account_info()
+                      return dict(balance=a.balance, leverage=a.leverage, currency=a.currency, name=str(a.company))
+                  return dict(balance=self.cfg.balance, leverage=self.cfg.leverage, currency="USD",
+                              name={"yahoo": "Yahoo data", "demo": "DEMO data"}.get(self.source, "manual"))
+
+              def spec(self, pair, price):
+                  pip = pip_of(pair)
+                  if self.mt5:
+                      s = self.mt5_symbol(pair)
+                      si = self.mt5.symbol_info(s)
+                      p = si.point * (10 if si.digits in (3, 5) else 1)
+                      return dict(pip=p, digits=si.digits, tick_size=si.trade_tick_size, tick_value=si.trade_tick_value,
+                                  contract=si.trade_contract_size, min_lot=si.volume_min, step=si.volume_step,
+                                  max_lot=si.volume_max, spread=si.spread * si.point)
+                  base, quote = pair[:3], pair[3:]
+                  ts = pip / 10
+                  tv = ts * self.cfg.contract if quote == "USD" else (ts * self.cfg.contract / price if base == "USD" else None)
+                  return dict(pip=pip, digits=digits_of(pair), tick_size=ts, tick_value=tv, contract=self.cfg.contract,
+                              min_lot=self.cfg.min_lot, step=self.cfg.lot_step, max_lot=100.0, spread=self.cfg.spread * pip)
+
+
+          # ------------------------------------------------------------------ 3. TECHNICAL AGENT
+          def pivots(df, w=5):
+              hi, lo = df.high, df.low
+              ph = hi[hi == hi.rolling(2 * w + 1, center=True).max()]
+              pl = lo[lo == lo.rolling(2 * w + 1, center=True).min()]
+              return ph, pl
+
+
+          def analyze(df, F, tf, pair, spec, spread):
+              price = float(df.close.iloc[-1])
+              at = float(F["atr"].iloc[-1])
+              pip = spec["pip"]
+              e20, e50 = float(F["e20"].iloc[-1]), float(F["e50"].iloc[-1])
+              adx_v, rsi_v = float(F["adx"].iloc[-1]), float(F["rsi"].iloc[-1])
+              hist, hist_p = float(F["hist"].iloc[-1]), float(F["hist"].iloc[-2])
+              htf_v = F["htf"].iloc[-1]
+              trend = "UP" if (e20 > e50 and price > e50) else "DOWN" if (e20 < e50 and price < e50) else "SIDEWAYS"
+              htf_trend = "n/a" if pd.isna(htf_v) else ("UP" if price > htf_v else "DOWN")
+              adx_txt = "kamzor/range" if adx_v < 20 else "ban raha" if adx_v < 25 else "mazboot" if adx_v < 40 else "bohat mazboot"
+              rsi_txt = ("overbought" if rsi_v > 70 else "bullish" if rsi_v > 55 else "neutral" if rsi_v >= 45
+                         else "bearish" if rsi_v >= 30 else "oversold")
+              macd_txt = ("bullish" if hist > 0 else "bearish") + (", barh raha" if abs(hist) > abs(hist_p) else ", kamzor ho raha")
+              tail_atr = F["atr"].tail(200)
+              vol_pct = float((tail_atr < at).mean() * 100)
+              hr = int(df.index[-1].hour)
+              sess = ("Asia (shant)" if hr < 7 else "London" if hr < 12 else "London+NY overlap (sab se behtar)" if hr < 16
+                      else "New York" if hr < 20 else "Raat (kam liquidity)")
+              ph, pl = pivots(df.tail(400))
+              res = sorted([float(v) for v in ph.values if v > price])[:2] or [float(df.high.tail(50).max())]
+              sup = sorted([float(v) for v in pl.values if v < price], reverse=True)[:2] or [float(df.low.tail(50).min())]
+              d_res, d_sup = (res[0] - price) / at, (price - sup[0]) / at
+              sp_pips = spread / pip
+              sp_pct = spread / (1.5 * at) * 100 if at > 0 else 0
+              T = TFS[tf]["hn"]
+              notes = [
+                  f"{tf} trend {trend}: EMA20 {'>' if e20 > e50 else '<'} EMA50, price EMA50 ke {'upar' if price > e50 else 'neeche'}.",
+                  f"Bada trend ({T}): {htf_trend}. " + ("Dono timeframes ek taraf hain." if htf_trend == trend and trend != "SIDEWAYS"
+                                                       else "Dono timeframes mein farq hai, ehtiyat."),
+                  f"ADX {adx_v:.0f} ({adx_txt}). RSI {rsi_v:.0f} ({rsi_txt}). MACD {macd_txt}.",
+                  f"Volatility: ATR {at / pip:.1f} pips, pichle 200 candles mein {vol_pct:.0f} percentile.",
+                  f"Nazdeeki resistance {res[0]:.{spec['digits']}f} ({d_res:.1f} ATR door), support {sup[0]:.{spec['digits']}f} ({d_sup:.1f} ATR door).",
+                  f"Session: {sess}. Spread {sp_pips:.1f} pips (SL ka ~{sp_pct:.0f}%).",
+              ]
+              return dict(price=price, atr=at, atr_pips=at / pip, trend=trend, htf=htf_trend, hn=T, adx=adx_v, rsi=rsi_v,
+                          vol_pct=vol_pct, session=sess, hour=hr, res=res, sup=sup, d_res=d_res, d_sup=d_sup,
+                          spread_pips=sp_pips, spread_pct=sp_pct, notes=notes, digits=spec["digits"])
+
+
+          # ------------------------------------------------------------------ 4. NEWS AGENT
+          def http_get(url, timeout=12):
+              req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+              with urllib.request.urlopen(req, timeout=timeout) as r:
+                  return r.read()
+
+
+          class NewsAgent:
+              CAL_URL = "https://nfs.faireconomy.media/ff_calendar_thisweek.json"
+
+              def __init__(self, cfg):
+                  self.cfg, self.cal, self.t_cal, self.ok = cfg, None, 0.0, None
+                  self.heads, self.t_head = {}, {}
+
+              def calendar(self):
+                  if self.cfg.no_news:
+                      return []
+                  if self.cal is not None and time.time() - self.t_cal < 1800:
+                      return self.cal
+                  try:
+                      data = json.loads(http_get(self.CAL_URL))
+                      ev = []
+                      for e in data:
+                          try:
+                              t = pd.to_datetime(e["date"], utc=True).tz_localize(None)
+                          except Exception:
+                              continue
+                          ev.append(dict(time=t, ccy=e.get("country", ""), title=e.get("title", ""),
+                                         impact=e.get("impact", ""), forecast=e.get("forecast", ""),
+                                         previous=e.get("previous", "")))
+                      self.cal, self.ok = ev, True
+                  except Exception as ex:
+                      print(f"[news] calendar nahi mila: {ex}")
+                      self.cal, self.ok = self.cal or [], False
+                  self.t_cal = time.time()
+                  return self.cal
+
+              def events(self, pair, now):
+                  ccy = {pair[:3], pair[3:]}
+                  out = []
+                  for e in self.calendar():
+                      if e["ccy"] in ccy and e["impact"] in ("High", "Medium"):
+                          dt_h = (e["time"] - now).total_seconds() / 3600
+                          if -2 <= dt_h <= 24:
+                              out.append(dict(e, in_hours=dt_h))
+                  return sorted(out, key=lambda x: x["time"])
+
+              def headlines(self, pair):
+                  if self.cfg.no_news:
+                      return []
+                  if pair in self.heads and time.time() - self.t_head.get(pair, 0) < 1800:
+                      return self.heads[pair]
+                  out = []
+                  try:
+                      q = urllib.parse.quote(f"{pair[:3]} {pair[3:]} forex")
+                      root = ET.fromstring(http_get(f"https://news.google.com/rss/search?q={q}&hl=en-US&gl=US&ceid=US:en"))
+                      for it in root.iter("item"):
+                          out.append(dict(title=(it.findtext("title") or "").strip(), date=(it.findtext("pubDate") or "")[:22]))
+                          if len(out) >= 5:
+                              break
+                  except Exception:
+                      pass
+                  self.heads[pair], self.t_head[pair] = out, time.time()
+                  return out
+
+              def snapshot(self, pair):
+                  now = now_utc()
+                  ev = self.events(pair, now)
+                  win = self.cfg.news_window
+                  block = [e for e in ev if e["impact"] == "High" and -15 <= e["in_hours"] * 60 <= win]
+                  return dict(events=ev, headlines=self.headlines(pair), blocked=block[0] if block else None,
+                              ok=self.ok, disabled=self.cfg.no_news)
+
+
+          # ------------------------------------------------------------------ 5. RISK AGENT + journal
+          def size_trade(spec, pair, price, sl_dist, acct, risk_pct):
+              if not spec["tick_value"] or spec["tick_size"] <= 0:
+                  return None
+              bal = acct["balance"]
+              lpl = sl_dist / spec["tick_size"] * spec["tick_value"]
+              lots = bal * risk_pct / 100 / lpl
+              notional1 = spec["contract"] * (price if pair[:3] != "USD" else 1.0)
+              lots = min(lots, 10 * bal / notional1)
+              lots = max(spec["min_lot"], min(math.floor(lots / spec["step"] + 1e-9) * spec["step"], spec["max_lot"]))
+              lots = round(lots, 2)
+              notional = lots * notional1
+              rec = next((L for L in LEVS if notional / L <= 0.15 * bal), LEVS[-1])
+              return dict(lots=lots, risk_money=lots * lpl, margin=notional / acct["leverage"],
+                          eff=notional / bal, rec_lev=rec, warn=lots * lpl > bal * risk_pct / 100 * 1.5)
+
+
+          class Journal:
+              def __init__(self):
+                  self.items = []
+                  if os.path.exists(JOURNAL_FILE):
+                      try:
+                          self.items = json.load(open(JOURNAL_FILE))
+                      except Exception:
+                          self.items = []
+
+              def save(self):
+                  try:
+                      json.dump(self.items[-500:], open(JOURNAL_FILE, "w"), indent=1)
+                  except Exception:
+                      pass
+
+              def add(self, e):
+                  self.items.append(e)
+                  self.save()
+
+              def today(self):
+                  d = str(now_utc().date())
+                  rows = [x for x in self.items if x["time"][:10] == d]
+                  return dict(n=len(rows), r=sum(x.get("r", 0) for x in rows if x["status"] == "closed"))
+
+              def update(self, key, df, spread):
+                  closed = []
+                  for x in self.items:
+                      if x["status"] != "open" or x["key"] != key:
+                          continue
+                      seg = df[df.index > pd.Timestamp(x["time"])]
+                      d = x["dir"]
+                      for k, (ts, row) in enumerate(seg.iterrows(), start=1):
+                          hs = row.low <= x["sl"] if d == 1 else row.high >= x["sl"]
+                          ht = row.high >= x["tp"] if d == 1 else row.low <= x["tp"]
+                          if hs or ht or k >= x["hold"]:
+                              risk = abs(x["entry"] - x["sl"])
+                              r = -1.0 if hs else x["rr"] if ht else (row.close - x["entry"]) * d / risk
+                              x.update(status="closed", r=round(r - spread / risk, 2), result="SL" if hs else "TP" if ht else "TIME",
+                                       closed=str(ts))
+                              closed.append(x)
+                              break
+                  if closed:
+                      self.save()
+                  return closed
+
+
+          # ------------------------------------------------------------------ 7. REPORTER
+          def send_whatsapp(text):
+              to = os.getenv("WA_TO")
+              text = text[:1500]
+              try:
+                  if os.getenv("TWILIO_SID") and to:
+                      sid, tok = os.getenv("TWILIO_SID"), os.getenv("TWILIO_TOKEN", "")
+                      frm = os.getenv("TWILIO_FROM", "+14155238886")
+                      data = urllib.parse.urlencode({"From": f"whatsapp:{frm}", "To": f"whatsapp:{to}", "Body": text}).encode()
+                      req = urllib.request.Request(f"https://api.twilio.com/2010-04-01/Accounts/{sid}/Messages.json", data=data)
+                      req.add_header("Authorization", "Basic " + base64.b64encode(f"{sid}:{tok}".encode()).decode())
+                      urllib.request.urlopen(req, timeout=20)
+                      return True
+                  if os.getenv("CALLMEBOT_KEY") and to:
+                      q = urllib.parse.urlencode({"phone": to, "text": text, "apikey": os.getenv("CALLMEBOT_KEY")})
+                      urllib.request.urlopen("https://api.callmebot.com/whatsapp.php?" + q, timeout=20)
+                      return True
+                  print("(WhatsApp set nahi hai, sirf screen par)")
+              except Exception as e:
+                  print("WhatsApp error:", e)
+              return False
+
+
+          def svg_chart(df, plan, digits, w=640, h=220, n=120):
+              d = df.tail(n)
+              c = d.close.values
+              lo, hi = float(d.low.min()), float(d.high.max())
+              if plan:
+                  lo, hi = min(lo, plan["sl"], plan["tp"]), max(hi, plan["sl"], plan["tp"])
+              pad = (hi - lo) * 0.06 or 1e-9
+              lo, hi = lo - pad, hi + pad
+              y = lambda v: 8 + (hi - v) / (hi - lo) * (h - 16)
+              x = lambda i: 6 + i * (w - 12) / max(len(c) - 1, 1)
+              pts = " ".join(f"{x(i):.1f},{y(v):.1f}" for i, v in enumerate(c))
+              e = ema(df.close, 20).tail(n).values
+              pts2 = " ".join(f"{x(i):.1f},{y(v):.1f}" for i, v in enumerate(e))
+              s = [f'<svg viewBox="0 0 {w} {h}" width="100%" role="img" aria-label="price chart">',
+                   f'<polyline points="{pts2}" fill="none" stroke="#f0a020" stroke-width="1" opacity=".7"/>',
+                   f'<polyline points="{pts}" fill="none" stroke="currentColor" stroke-width="1.5"/>']
+              if plan:
+                  for key, col, lab in (("entry", "#2962ff", "ENTRY"), ("sl", "#f23645", "SL"), ("tp", "#089981", "TP")):
+                      yy = y(plan[key])
+                      s.append(f'<line x1="0" x2="{w}" y1="{yy:.1f}" y2="{yy:.1f}" stroke="{col}" stroke-dasharray="5 4"/>')
+                      s.append(f'<text x="{w - 4}" y="{yy - 3:.1f}" text-anchor="end" font-size="11" fill="{col}">{lab} {plan[key]:.{digits}f}</text>')
+              s.append("</svg>")
+              return "".join(s)
+
+
+          CSS = """
+          :root{--bg:#f5f6f8;--card:#fff;--tx:#14171c;--mu:#6b7380;--bd:#dde1e7;--ok:#089981;--bad:#f23645;--warn:#e08a00;--blue:#2962ff}
+          @media (prefers-color-scheme:dark){:root{--bg:#0e1013;--card:#171a1f;--tx:#e6e9ee;--mu:#8b93a1;--bd:#2a2f37}}
+          *{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--tx);font:14px/1.45 system-ui,sans-serif;padding:12px}
+          h1{font-size:18px;margin:0 0 4px}.mu{color:var(--mu)}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(340px,1fr));gap:12px;margin-top:12px}
+          .card{background:var(--card);border:1px solid var(--bd);border-radius:10px;padding:12px}
+          .badge{display:inline-block;padding:2px 10px;border-radius:12px;font-weight:700;color:#fff}.b-buy{background:var(--ok)}.b-sell{background:var(--bad)}
+          .b-no{background:#7a828f}.b-wait{background:var(--warn)}h3{margin:12px 0 4px;font-size:13px;text-transform:uppercase;letter-spacing:.04em;color:var(--mu)}
+          table{width:100%;border-collapse:collapse;font-size:12.5px}td,th{padding:3px 5px;border-bottom:1px solid var(--bd);text-align:left}
+          .ok{color:var(--ok)}.bad{color:var(--bad)}.warn{color:var(--warn)}ul{margin:4px 0;padding-left:18px}
+          .bar{height:6px;background:var(--bd);border-radius:3px;overflow:hidden}.bar i{display:block;height:100%;background:var(--blue)}
+          .agents{display:flex;flex-wrap:wrap;gap:6px;margin-top:8px}.ag{border:1px solid var(--bd);border-radius:6px;padding:3px 8px;font-size:12px;background:var(--card)}
+          .scroll{overflow-x:auto}
+          """
+
+
+          def render_dashboard(desk):
+              cfg = desk.cfg
+              acct = desk.acct or {}
+              td = desk.journal.today()
+              parts = [f"<!doctype html><html><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'>"
+                       f"<meta http-equiv='refresh' content='30'><title>Forex Multi-Agent Desk</title><style>{CSS}</style></head><body>",
+                       "<h1>Forex Multi-Agent Desk</h1>",
+                       ("<div class='badge b-no' style='margin:4px 0'>DEMO: nakli data, nateeje asli nahi</div>" if desk.data.source == "demo" else ""),
+                       f"<div class='mu'>Update: {now_utc():%d-%b %H:%M} UTC | Data: {esc(desk.data.source)} | Account: {esc(acct.get('name', '-'))} "
+                       f"| Balance {acct.get('balance', 0):.0f} {esc(acct.get('currency', ''))} | Leverage 1:{acct.get('leverage', 0)}</div>"]
+              news_state = "band" if cfg.no_news else ("OK" if desk.news.ok else "data nahi mila")
+              agents = [("1 Data", f"{desk.data.source}"), ("2 Strategy Lab", f"{len(STRATS)} strategies"), ("3 Technical", "MTF + levels"),
+                        ("4 News", news_state), ("5 Risk", f"aaj {td['n']} signals, {td['r']:+.1f}R"),
+                        ("6 Judge", f"min score {cfg.min_score}"), ("7 Reporter", "WhatsApp on" if cfg.whatsapp else "WhatsApp off")]
+              parts.append("<div class='agents'>" + "".join(f"<span class='ag'><b>{esc(a)}</b> · {esc(b)}</span>" for a, b in agents) + "</div>")
+              parts.append("<div class='grid'>")
+              for key, st in desk.states.items():
+                  dec = st.get("decision")
+                  if not dec:
+                      parts.append(f"<div class='card'><b>{esc(key)}</b><div class='mu'>{esc(st.get('status', ''))}</div></div>")
+                      continue
+                  A, news = st["analysis"], st["news"]
+                  cls = {"BUY": "b-buy", "SELL": "b-sell"}.get(dec["action"], "b-wait" if dec["action"].startswith("WAIT") else "b-no")
+                  plan = dec.get("plan")
+                  parts.append(f"<div class='card'><div><b style='font-size:16px'>{esc(st['pair'])}</b> · {esc(st['tf'])} "
+                               f"<span class='badge {cls}'>{esc(dec['action'])}</span> <span class='mu'>{A['price']:.{A['digits']}f}</span></div>")
+                  parts.append(f"<div class='mu' style='margin-top:4px'>Confidence score {dec['score']}/100 (andaza, probability nahi)</div>"
+                               f"<div class='bar'><i style='width:{dec['score']}%'></i></div>")
+                  parts.append(svg_chart(st["chart_df"], plan, A["digits"]))
+                  if plan:
+                      parts.append("<h3>Trade plan</h3><table>"
+                                   f"<tr><td>Entry</td><td>{plan['entry']:.{A['digits']}f}</td><td>Lot</td><td>{plan.get('lots', 'n/a')}</td></tr>"
+                                   f"<tr><td class='bad'>SL</td><td>{plan['sl']:.{A['digits']}f} ({plan['sl_pips']:.0f} pips)</td>"
+                                   f"<td>Risk</td><td>{plan.get('risk_money', 0):.2f}</td></tr>"
+                                   f"<tr><td class='ok'>TP</td><td>{plan['tp']:.{A['digits']}f} ({plan['tp_pips']:.0f} pips)</td>"
+                                   f"<td>Margin</td><td>{plan.get('margin', 0):.2f}</td></tr>"
+                                   f"<tr><td>R:R</td><td>1:{plan['rr']:g}</td><td>Leverage</td><td>1:{plan.get('rec_lev', '-')} ya zyada</td></tr></table>")
+                  parts.append("<h3>Analysis</h3><ul>" + "".join(f"<li>{esc(n)}</li>" for n in A["notes"]) + "</ul>")
+                  parts.append("<h3>Judge: wajah</h3><ul>" + "".join(
+                      f"<li class='{'ok' if p > 0 else 'bad' if p < 0 else ''}'>{esc(t)} ({p:+d})</li>" if p else f"<li>{esc(t)}</li>"
+                      for t, p in dec["reasons"]) + "</ul>")
+                  parts.append("<h3>Strategy Lab (spread ke saath)</h3><div class='scroll'><table><tr><th>Strategy</th><th>SL/TP</th><th>Trades</th>"
+                               "<th>Win%</th><th>PF</th><th>Test PF</th><th>Net R</th><th>Verdict</th></tr>")
+                  for r in st["lab"]:
+                      a, t = r["all"], r["test"]
+                      fired = " 🔔" if r["name"] in dec.get("firing_names", []) else ""
+                      parts.append(f"<tr><td>{esc(r['name'])}{fired}</td><td>{r['sl']:g}ATR/1:{r['rr']:g}</td><td>{a['n']}</td><td>{a['win']:.0f}</td>"
+                                   f"<td>{a['pf']:.2f}</td><td>{t['pf']:.2f}</td><td>{a['net']:+.1f}</td>"
+                                   f"<td class='{'ok' if r['approved'] else 'bad'}'>{'PASS' if r['approved'] else 'FAIL'}</td></tr>")
+                  parts.append("</table></div>")
+                  parts.append("<h3>News</h3>")
+                  if news["disabled"]:
+                      parts.append("<div class='mu'>News check band hai.</div>")
+                  else:
+                      if news["ok"] is False:
+                          parts.append("<div class='warn'>Calendar nahi mila: high-impact news khud check karein.</div>")
+                      if news["blocked"]:
+                          parts.append(f"<div class='bad'>⛔ {esc(news['blocked']['ccy'])} {esc(news['blocked']['title'])} qareeb hai: trade block.</div>")
+                      if news["events"]:
+                          parts.append("<table>" + "".join(
+                              f"<tr><td>{e['time']:%a %H:%M}</td><td>{esc(e['ccy'])}</td><td class='{'bad' if e['impact'] == 'High' else 'warn'}'>{esc(e['impact'])}</td>"
+                              f"<td>{esc(e['title'])}</td><td class='mu'>f:{esc(e['forecast'])} p:{esc(e['previous'])}</td></tr>"
+                              for e in news["events"][:6]) + "</table>")
+                      elif news["ok"]:
+                          parts.append("<div class='mu'>Agle 24 ghante mein is pair ki major news nahi.</div>")
+                      if news["headlines"]:
+                          parts.append("<ul>" + "".join(f"<li>{esc(h['title'])}</li>" for h in news["headlines"]) + "</ul>"
+                                       "<div class='mu'>Headlines sirf dikhayi ja rahi hain, unka sentiment score nahi kiya jata.</div>")
+                  parts.append("</div>")
+              parts.append("</div>")
+              rows = list(reversed(desk.journal.items[-15:]))
+              parts.append("<div class='card' style='margin-top:12px'><h3>Journal (aakhri signals)</h3><div class='scroll'><table><tr><th>Time</th><th>Pair</th><th>Strategy</th>"
+                           "<th>Side</th><th>Entry</th><th>SL</th><th>TP</th><th>Lot</th><th>Status</th><th>R</th></tr>")
+              for x in rows:
+                  parts.append(f"<tr><td>{esc(x['time'][5:16])}</td><td>{esc(x['key'])}</td><td>{esc(x['strategy'])}</td>"
+                               f"<td>{'BUY' if x['dir'] == 1 else 'SELL'}</td><td>{x['entry']:.5g}</td><td>{x['sl']:.5g}</td><td>{x['tp']:.5g}</td>"
+                               f"<td>{x.get('lots', '-')}</td><td>{esc(x.get('result', x['status']))}</td><td>{x.get('r', '')}</td></tr>")
+              parts.append("</table></div></div>")
+              parts.append("<p class='mu'>Ye analysis aur signals sirf maloomat hain, guarantee nahi. Backtest purane data par hai aur news ka asar "
+                           "backtest mein shamil nahi. Pehle demo account par aazmayein.</p></body></html>")
+              return "".join(parts)
+
+
+          # ------------------------------------------------------------------ 6. JUDGE + orchestration
+          class Desk:
+              def __init__(self, cfg):
+                  self.cfg = cfg
+                  self.data = DataAgent(cfg)
+                  self.news = NewsAgent(cfg)
+                  self.journal = Journal()
+                  self.states, self.acct = {}, None
+                  self.keys = [(p, t) for p in cfg.pairs for t in cfg.tf]
+                  os.makedirs(DASH_DIR, exist_ok=True)
+                  if cfg.cloud:
+                      self.journal.save()          # file hamesha bane, taake GitHub par save ho sake
+
+              # --- terminal summary of the lab
+              def print_lab(self, st):
+                  print(f"\n=== Strategy Lab: {st['pair']} {st['tf']} ===")
+                  for r in st["lab"]:
+                      a, t = r["all"], r["test"]
+                      print(f"  {'PASS' if r['approved'] else 'fail'}  {r['name']:<18} SL {r['sl']:g}ATR 1:{r['rr']:g}  "
+                            f"trades {a['n']:>3}  win {a['win']:>3.0f}%  PF {a['pf']:.2f}  testPF {t['pf']:.2f}  net {a['net']:+.1f}R")
+
+              def decide(self, st, df, F, spec, spread, acct):
+                  cfg, A, news, lab = self.cfg, st["analysis"], st["news"], st["lab"]
+                  sec = TFS[st["tf"]]["sec"]
+                  candle = df.index[-1]
+                  reasons, firing = [], []
+                  approved = [r for r in lab if r["approved"]]
+                  age = (now_utc() - candle).total_seconds()
+                  if cfg.cloud:      # GitHub run: sirf taaza band hui candle (cron ki der ka khayal rakh kar)
+                      fresh = sec <= age <= sec + cfg.cloud_window * 60
+                  else:
+                      fresh = age <= sec * 2.5 or self.data.source == "demo"
+                  sess_on = cfg.session and sec <= 3600
+                  sess_ok = (not sess_on) or (7 <= candle.hour < 20)
+
+                  for r in approved:
+                      d = int(STRATS[r["name"]](df, F).iloc[-1])
+                      if d:
+                          firing.append((r, d))
+
+                  action, score = "WAIT", 0
+                  if not approved:
+                      action = "NO EDGE"
+                      reasons.append(("Koi strategy test pass nahi hui: is pair/timeframe par abhi edge nahi mila.", 0))
+                  elif not fresh:
+                      action = "MARKET CLOSED"
+                      reasons.append(("Taaza candle nahi (market band ya data purana).", 0))
+                  elif not firing:
+                      action = "WAIT: setup nahi"
+                      reasons.append((f"{len(approved)} approved strategy hain, par abhi koi signal nahi de rahi.", 0))
+                  else:
+                      dirs = {d for _, d in firing}
+                      if len(dirs) > 1:
+                          action = "NO TRADE: strategies mukhalif"
+                          reasons.append(("Approved strategies ek dusre ke ulat signal de rahi hain.", 0))
+                      else:
+                          d = dirs.pop()
+                          firing.sort(key=lambda x: x[0]["test"]["pf"], reverse=True)
+                          prim = firing[0][0]
+                          score = 40
+                          reasons.append((f"Primary: {prim['name']} (test PF {prim['test']['pf']:.2f}, {prim['test']['n']} test trades)", 0))
+                          pts = int(min(20, max(0, (prim["test"]["pf"] - 1.0) * 20)))
+                          reasons.append(("Strategy ki out-of-sample quwwat", pts)); score += pts
+                          if len(firing) > 1:
+                              pts = min(20, 10 * (len(firing) - 1))
+                              reasons.append((f"{len(firing) - 1} aur approved strategy sehmat", pts)); score += pts
+                          want = "UP" if d == 1 else "DOWN"
+                          if A["htf"] == want:
+                              reasons.append((f"Bada trend ({A['hn']}) trade ki taraf", 10)); score += 10
+                          elif A["htf"] != "n/a":
+                              reasons.append((f"Bada trend ({A['hn']}) trade ke khilaf", -25)); score -= 25
+                          if A["adx"] >= 25:
+                              reasons.append(("ADX mazboot", 5)); score += 5
+                          if "London" in A["session"] or "New York" in A["session"]:
+                              reasons.append(("Active session", 5)); score += 5
+                          near = A["d_res"] if d == 1 else A["d_sup"]
+                          if near < 1.0:
+                              reasons.append((f"{'Resistance' if d == 1 else 'Support'} sirf {near:.1f} ATR door", -10)); score -= 10
+                          if A["spread_pct"] > 15:
+                              reasons.append((f"Spread SL ka {A['spread_pct']:.0f}%", -10)); score -= 10
+                          score = max(0, min(100, score))
+
+                          risk_dist = max(prim["sl"] * A["atr"], 5 * spread)
+                          entry = float(df.close.iloc[-1])
+                          plan = dict(entry=entry, sl=entry - d * risk_dist, tp=entry + d * risk_dist * prim["rr"], rr=prim["rr"],
+                                      sl_pips=risk_dist / spec["pip"], tp_pips=risk_dist * prim["rr"] / spec["pip"],
+                                      dir=d, strategy=prim["name"])
+                          pos = size_trade(spec, st["pair"], entry, risk_dist, acct, cfg.risk)
+                          if pos:
+                              plan.update(pos)
+                          else:
+                              plan["lots"] = "n/a"
+
+                          td = self.journal.today()
+                          block = None
+                          if news["blocked"]:
+                              block = f"News ({news['blocked']['ccy']} {news['blocked']['title']}) qareeb"
+                          elif not sess_ok:
+                              block = "Session ke bahar (07-20 UTC)"
+                          elif td["n"] >= cfg.max_day_signals:
+                              block = f"Aaj ke {cfg.max_day_signals} signals poore"
+                          elif td["r"] <= -cfg.daily_loss_r:
+                              block = f"Aaj ka nuksan limit ({td['r']:+.1f}R)"
+                          elif any(x["key"] == f"{st['pair']}|{st['tf']}" and x["time"] == str(candle) for x in self.journal.items):
+                              block = "Is candle ka signal pehle bheja ja chuka"
+                          elif any(x["status"] == "open" and x["key"] == f"{st['pair']}|{st['tf']}" for x in self.journal.items):
+                              block = "Is pair par trade pehle se chal raha hai"
+                          elif plan.get("warn"):
+                              block = "Minimum lot par bhi risk zyada (balance chhota)"
+                          elif spread > 0.25 * risk_dist:
+                              block = "Spread SL ke muqable mein bohat bada"
+                          if block:
+                              action = "NO TRADE: " + block
+                              reasons.append((block, 0))
+                          elif score < cfg.min_score:
+                              action = f"NO TRADE: score {score} < {cfg.min_score}"
+                          else:
+                              action = "BUY" if d == 1 else "SELL"
+                              st["decision"] = dict(action=action, score=score, reasons=reasons, plan=plan,
+                                                    firing_names=[f[0]["name"] for f in firing])
+                              self.signal(st, plan, firing, A, acct)
+                              return
+                          st["decision"] = dict(action=action, score=score, reasons=reasons, plan=plan,
+                                                firing_names=[f[0]["name"] for f in firing])
+                          return
+                  st["decision"] = dict(action=action, score=score, reasons=reasons, plan=None, firing_names=[])
+
+              def signal(self, st, plan, firing, A, acct):
+                  key = f"{st['pair']}|{st['tf']}"
+                  dg = A["digits"]
+                  entry = dict(key=key, strategy=plan["strategy"], dir=plan["dir"], entry=plan["entry"], sl=plan["sl"], tp=plan["tp"],
+                               rr=plan["rr"], lots=plan.get("lots"), hold=self.cfg.hold, time=str(st["candle"]), status="open")
+                  self.journal.add(entry)
+                  msg = (f"📊 SIGNAL {st['pair']} {st['tf']}: {'BUY 🟢' if plan['dir'] == 1 else 'SELL 🔴'}\n"
+                         f"Strategy: {plan['strategy']} (+{len(firing) - 1} sehmat)\n"
+                         f"Score {st['decision']['score']}/100\n\n"
+                         f"Entry ~ {plan['entry']:.{dg}f}\n"
+                         f"SL: {plan['sl']:.{dg}f} ({plan['sl_pips']:.0f} pips)\n"
+                         f"TP: {plan['tp']:.{dg}f} ({plan['tp_pips']:.0f} pips)  R:R 1:{plan['rr']:g}\n")
+                  if plan.get("lots") != "n/a":
+                      msg += (f"Lot: {plan['lots']} | Risk {plan['risk_money']:.2f} {acct['currency']}\n"
+                              f"Margin {plan['margin']:.2f} | Leverage 1:{plan['rec_lev']} ya zyada\n")
+                  msg += (f"\nAnalysis: {st['tf']} {A['trend']}, {A['hn']} {A['htf']}, ADX {A['adx']:.0f}, RSI {A['rsi']:.0f}\n"
+                          f"Session: {A['session']}\n"
+                          f"Nazdeek: resistance {A['d_res']:.1f} ATR, support {A['d_sup']:.1f} ATR\n"
+                          f"\n⚠️ Guarantee nahi. SL zaroor lagayein, XM/broker app mein live price dekhein.")
+                  print("\n" + msg + "\n")
+                  if self.cfg.whatsapp:
+                      send_whatsapp(msg)
+
+              def notify_outcome(self, x):
+                  m = (f"{x['key'].replace('|', ' ')} {'BUY' if x['dir'] == 1 else 'SELL'}: "
+                       f"{'TP HIT ✅' if x['result'] == 'TP' else 'SL HIT ❌' if x['result'] == 'SL' else 'TIME EXIT ⏱'} ({x['r']:+.2f}R)")
+                  print(m)
+                  if self.cfg.whatsapp:
+                      send_whatsapp(m)
+
+              def update(self, pair, tf):
+                  key = f"{pair}|{tf}"
+                  st = self.states.setdefault(key, dict(pair=pair, tf=tf, status="init", lab=None, candle=None, lab_t=0))
+                  df = self.data.history(pair, tf)
+                  if df is None:
+                      st["status"] = "data nahi mila (pair/timeframe ya internet check karein)"
+                      return
+                  st["status"] = "ok"
+                  acct = self.data.account()
+                  self.acct = acct
+                  spec = self.data.spec(pair, float(df.close.iloc[-1]))
+                  spread = spec["spread"] if spec["spread"] > 0 else self.cfg.spread * spec["pip"]
+                  for x in self.journal.update(key, df, spread):
+                      self.notify_outcome(x)
+                  candle = df.index[-1]
+                  if st.get("candle") == candle and st.get("decision"):
+                      st["news"] = self.news.snapshot(pair)
+                      return
+                  F = features(df, tf)
+                  if st["lab"] is None and self.cfg.cloud:
+                      st["lab"], st["lab_t"] = self.load_lab(key)
+                  if st["lab"] is None or time.time() - st["lab_t"] > self.cfg.relab_hours * 3600:
+                      print(f"[{pair} {tf}] strategies backtest ho rahi hain...")
+                      st["lab"] = run_lab(df, F, tf, spread, self.cfg)
+                      st["lab_t"] = time.time()
+                      self.print_lab(st)
+                      if self.cfg.cloud:
+                          self.save_lab(key, st)
+                  st["candle"] = candle
+                  st["analysis"] = analyze(df, F, tf, pair, spec, spread)
+                  st["chart_df"] = df.tail(150)
+                  st["news"] = self.news.snapshot(pair)
+                  self.decide(st, df, F, spec, spread, acct)
+                  d = st["decision"]
+                  print(f"[{now_utc():%H:%M}] {pair} {tf}: {d['action']}  (score {d['score']})")
+
+              def load_lab(self, key):
+                  try:
+                      d = json.load(open(LAB_FILE)).get(key)
+                      if d and time.time() - d["t"] <= self.cfg.relab_hours * 3600:
+                          return d["rows"], d["t"]
+                  except Exception:
+                      pass
+                  return None, 0
+
+              def save_lab(self, key, st):
+                  try:
+                      d = json.load(open(LAB_FILE)) if os.path.exists(LAB_FILE) else {}
+                  except Exception:
+                      d = {}
+                  d[key] = dict(t=st["lab_t"], rows=st["lab"])
+                  try:
+                      json.dump(d, open(LAB_FILE, "w"))
+                  except Exception as e:
+                      print("lab cache save nahi hua:", e)
+
+              def write_dashboard(self):
+                  try:
+                      with open(os.path.join(DASH_DIR, "index.html"), "w", encoding="utf-8") as f:
+                          f.write(render_dashboard(self))
+                  except Exception as e:
+                      print("dashboard error:", e)
+
+              def serve(self, port):
+                  class Quiet(SimpleHTTPRequestHandler):
+                      def log_message(self, *a):
+                          pass
+                  srv = ThreadingHTTPServer(("0.0.0.0", port), partial(Quiet, directory=DASH_DIR))
+                  threading.Thread(target=srv.serve_forever, daemon=True).start()
+                  try:
+                      s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+                      s.connect(("8.8.8.8", 80))
+                      ip = s.getsockname()[0]
+                      s.close()
+                  except Exception:
+                      ip = "laptop-ka-IP"
+                  print(f"\nDashboard: http://localhost:{port}  |  Phone (same WiFi): http://{ip}:{port}\n")
+
+              def run(self):
+                  cfg = self.cfg
+                  if cfg.serve:
+                      self.serve(cfg.serve)
+                  print(f"Desk chal raha hai | data: {self.data.source} | {', '.join(f'{p} {t}' for p, t in self.keys)}")
+                  while True:
+                      for pair, tf in self.keys:
+                          try:
+                              self.update(pair, tf)
+                          except Exception as e:
+                              print(f"{pair} {tf} error: {e}")
+                      self.write_dashboard()
+                      if cfg.once:
+                          path = os.path.abspath(os.path.join(DASH_DIR, "index.html"))
+                          print(f"\nDashboard file: {path}")
+                          return
+                      time.sleep(cfg.poll)
+
+
+          # ------------------------------------------------------------------ CLI
+          def parse_args(argv=None):
+              p = argparse.ArgumentParser(description="Forex multi-agent desk")
+              p.add_argument("--source", default="auto", choices=["auto", "mt5", "yahoo", "demo"])
+              p.add_argument("--pairs", nargs="*", default=None)
+              p.add_argument("--tf", nargs="*", default=None, help="M1 M5 M15 M30 H1 H4 D1")
+              p.add_argument("--balance", type=float, default=None)
+              p.add_argument("--leverage", type=int, default=None)
+              p.add_argument("--risk", type=float, default=1.0, help="risk %% per trade")
+              p.add_argument("--contract", type=int, default=100000)
+              p.add_argument("--min-lot", dest="min_lot", type=float, default=0.01)
+              p.add_argument("--lot-step", dest="lot_step", type=float, default=0.01)
+              p.add_argument("--spread", type=float, default=1.5, help="spread pips (Yahoo/demo mein)")
+              p.add_argument("--min-score", dest="min_score", type=int, default=60)
+              p.add_argument("--min-trades", dest="min_trades", type=int, default=30)
+              p.add_argument("--hold", type=int, default=48)
+              p.add_argument("--cooldown", type=int, default=6)
+              p.add_argument("--news-window", dest="news_window", type=int, default=45, help="high-impact news se kitne minute pehle block")
+              p.add_argument("--no-news", dest="no_news", action="store_true")
+              p.add_argument("--no-session", dest="session", action="store_false", help="07-20 UTC wali shart hatao")
+              p.add_argument("--max-day-signals", dest="max_day_signals", type=int, default=4)
+              p.add_argument("--daily-loss-r", dest="daily_loss_r", type=float, default=3.0)
+              p.add_argument("--relab-hours", dest="relab_hours", type=float, default=12.0)
+              p.add_argument("--no-whatsapp", dest="whatsapp", action="store_false")
+              p.add_argument("--poll", type=int, default=60)
+              p.add_argument("--serve", type=int, default=0, help="dashboard port (jaise 8000)")
+              p.add_argument("--once", action="store_true", help="ek baar chala kar band")
+              p.add_argument("--cloud", action="store_true", help="GitHub Actions mode: ek baar scan, sirf WhatsApp")
+              p.add_argument("--cloud-window", dest="cloud_window", type=int, default=25,
+                             help="candle band hone ke baad kitne minute tak signal bheja jaye")
+              p.add_argument("--path", default=None, help="MT5 terminal64.exe")
+              p.add_argument("--suffix", default="")
+              p.add_argument("--bars", type=int, default=None)
+              p.add_argument("--server-offset", dest="server_offset", type=int, default=2)
+              cfg = p.parse_args(argv)
+              try:
+                  if cfg.pairs is None:
+                      ans = input("Pair likhein (jaise EURUSD GBPUSD), khali = sab major pairs: ").strip()
+                      cfg.pairs = ans.upper().replace(",", " ").split() or DEFAULT_PAIRS
+                  if cfg.tf is None:
+                      ans = input("Timeframe (M1 M5 M15 M30 H1 H4 D1, ek ya zyada) [M15]: ").strip().upper()
+                      cfg.tf = ans.replace(",", " ").split() or ["M15"]
+                  if cfg.balance is None:
+                      cfg.balance = float(input("Aap ka balance (USD) [1000]: ").strip() or 1000)
+                  if cfg.leverage is None:
+                      cfg.leverage = int(input("Aap ke account ki leverage [500]: ").strip() or 500)
+              except EOFError:
+                  cfg.pairs = cfg.pairs or DEFAULT_PAIRS
+                  cfg.tf = cfg.tf or ["M15"]
+                  cfg.balance = cfg.balance or float(os.getenv("BALANCE") or 1000)
+                  cfg.leverage = cfg.leverage or 500
+              if cfg.cloud:
+                  cfg.once = True
+                  if cfg.source == "auto":
+                      cfg.source = "yahoo"
+              cfg.pairs = [x.upper().replace("=X", "") for x in cfg.pairs]
+              cfg.tf = [x.upper() for x in cfg.tf]
+              for t in cfg.tf:
+                  if t not in TFS:
+                      raise SystemExit(f"Timeframe galat: {t}. Sahi: {' '.join(TFS)}")
+              return cfg
+
+
+          if __name__ == "__main__":
+              Desk(parse_args()).run()
+
+          PYEOF
+
+      - name: Install
+        run: pip install pandas numpy requests
+
+      - name: Market scan
+        run: python forex_desk.py --cloud --pairs $PAIRS --tf $TF --balance $BALANCE --leverage $LEVERAGE --spread 1.5
+
+      - name: Record save
+        run: |
+          git config user.name "forex-desk"
+          git config user.email "forex-desk@users.noreply.github.com"
+          git add desk_journal.json desk_lab.json 2>/dev/null || true
+          git diff --cached --quiet || (git commit -m "state [skip ci]" && git push)
